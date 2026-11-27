@@ -12,7 +12,16 @@ included. Hits are reported by the name's line in the names file (or its
 position in OMNI_PRIVATE_NAMES), not by the name, so the output is safe to
 show in a public CI log; --show-names prints the names for local use.
 
-Exit codes: 0 clean, 1 private name found, 2 no usable name list or git error.
+In GitHub Actions (GITHUB_ACTIONS=true) the script also emits one ::error::
+annotation per failure: the setup reason, or the path, line and entry number
+of a hit. Annotations never contain a name, even with --show-names; a path
+that contains a name is printed with the name replaced by <private name>.
+
+Exit codes:
+  0  clean
+  1  a private name was found (the only reason for 1)
+  2  setup error: no list or an empty list, an invalid entry, an unreadable
+     names file, a git error, or invalid arguments
 """
 import argparse
 import os
@@ -22,6 +31,31 @@ import sys
 from pathlib import Path
 
 WORD = re.compile(r"[A-Za-z0-9_]+")
+IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+class SetupError(Exception):
+    """A reason the scan cannot be trusted; always exit 2."""
+
+
+def escape_data(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def escape_property(text):
+    return escape_data(text).replace(":", "%3A").replace(",", "%2C")
+
+
+def annotate(message, path=None, line=None):
+    """Emit one GitHub Actions error annotation; a no-op outside Actions."""
+    if not IN_ACTIONS:
+        return
+    props = ["title=private-name guard"]
+    if path is not None:
+        props.append(f"file={escape_property(path)}")
+        if line:
+            props.append(f"line={line}")
+    print(f"::error {','.join(props)}::{escape_data(message)}", flush=True)
 
 
 def load_names(args):
@@ -29,24 +63,36 @@ def load_names(args):
     path = args.names_file or os.environ.get("OMNI_PRIVATE_NAMES_FILE")
     names = []
     if path:
-        for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SetupError(f"cannot read the names file ({type(exc).__name__})") from None
+        for number, line in enumerate(lines, 1):
             text = line.split("#", 1)[0].strip()
             if text:
                 names.append((f"line {number}", text))
-    elif os.environ.get("OMNI_PRIVATE_NAMES"):
+    elif os.environ.get("OMNI_PRIVATE_NAMES", "").strip():
         parts = re.split(r"[\s,]+", os.environ["OMNI_PRIVATE_NAMES"].strip())
         names = [(f"entry {i}", p) for i, p in enumerate(parts, 1) if p]
+    if not names:
+        raise SetupError("no name list given, or the list is empty "
+                         "(set OMNI_PRIVATE_NAMES or pass --names-file); "
+                         "refusing to report the repository clean")
     for label, name in names:
         if not WORD.fullmatch(name):
-            sys.exit(f"check_private_names: {label} of the name list is not a single word")
+            raise SetupError(f"{label} of the name list is not a single word "
+                             "(letters, digits and '_' only)")
     return names
 
 
-def git(root, *argv):
-    result = subprocess.run(["git", *argv], cwd=root, capture_output=True)
+def git(root, *argv, stdin=None):
+    try:
+        result = subprocess.run(["git", *argv], cwd=root, capture_output=True, input=stdin)
+    except OSError as exc:
+        raise SetupError(f"cannot run git ({type(exc).__name__})") from None
     if result.returncode != 0:
-        sys.exit(f"check_private_names: git {' '.join(argv)} failed: "
-                 f"{result.stderr.decode(errors='replace').strip()}")
+        detail = result.stderr.decode(errors="replace").strip().splitlines()
+        raise SetupError(f"git {argv[0]} failed: {detail[0] if detail else 'no message'}")
     return result.stdout
 
 
@@ -69,11 +115,8 @@ def index(root):
                 entries.append((rel, sha))
     if not entries:
         return
-    batch = subprocess.run(["git", "cat-file", "--batch"], cwd=root, capture_output=True,
-                           input="".join(f"{sha}\n" for _, sha in entries).encode())
-    if batch.returncode != 0:
-        sys.exit("check_private_names: git cat-file --batch failed")
-    data, pos = batch.stdout, 0
+    data = git(root, "cat-file", "--batch", stdin="".join(f"{sha}\n" for _, sha in entries).encode())
+    pos = 0
     for rel, _sha in entries:
         header_end = data.index(b"\n", pos)
         size = int(data[pos:header_end].split()[2])
@@ -82,18 +125,8 @@ def index(root):
         pos = start + size + 1
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("--names-file", help="file with one private name per line")
-    parser.add_argument("--root", help="repository root (default: this script's repository)")
-    parser.add_argument("--show-names", action="store_true", help="print matched names (local use only)")
-    args = parser.parse_args()
-
+def scan(args):
     names = load_names(args)
-    if not names:
-        print("check_private_names: no name list given; refusing to report the repository clean.",
-              file=sys.stderr)
-        return 2
     label_of = {name.lower(): label for label, name in names}
     pattern = re.compile(
         r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(n) for n in sorted(label_of, key=len, reverse=True))
@@ -114,10 +147,21 @@ def main():
             for m in pattern.finditer(text):
                 hits.append((source, rel, text.count("\n", 0, m.start()) + 1, m.group(1)))
 
+    def safe(path):  # a path can itself contain a name: mask it before printing
+        return path if args.show_names else pattern.sub("<private name>", path)
+
+    annotated = set()
     for source, rel, line, word in hits:
-        where = f"{rel} (path)" if line == 0 else f"{rel}:{line}"
-        what = word if args.show_names else f"name at {label_of[word.lower()]}"
+        label = label_of[word.lower()]
+        shown = safe(rel)
+        where = f"{shown} (path)" if line == 0 else f"{shown}:{line}"
+        what = word if args.show_names else f"name at {label}"
         print(f"PRIVATE NAME [{source}] {where}: {what}")
+        if (rel, line, label) not in annotated:  # the same hit in tree and index: one annotation
+            annotated.add((rel, line, label))
+            masked = pattern.sub("<private name>", rel)  # annotations never carry a name
+            place = "in the file path" if line == 0 else f"at {masked}:{line}"
+            annotate(f"private name {place}: name at {label} of the list", masked, line)
     if hits:
         print(f"check_private_names: FAILED, {len(hits)} hit(s) in {scanned} scanned files "
               f"against {len(names)} names.")
@@ -125,6 +169,20 @@ def main():
     print(f"check_private_names: clean, {scanned} files scanned (working tree and index) "
           f"against {len(names)} names.")
     return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--names-file", help="file with one private name per line")
+    parser.add_argument("--root", help="repository root (default: this script's repository)")
+    parser.add_argument("--show-names", action="store_true", help="print matched names (local use only)")
+    args = parser.parse_args()  # invalid arguments exit 2 (argparse)
+    try:
+        return scan(args)
+    except SetupError as exc:
+        print(f"check_private_names: SETUP ERROR: {exc}", file=sys.stderr)
+        annotate(f"setup error: {exc}")
+        return 2
 
 
 if __name__ == "__main__":
