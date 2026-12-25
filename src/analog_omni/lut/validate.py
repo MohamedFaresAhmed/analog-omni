@@ -15,7 +15,10 @@ interpolation, not the formulas (those were checked against AC analysis separate
 Acceptance follows the legacy validator's structure: per quantity at least ``min_points``
 points, at least ``min_coverage`` with a finite table value and reference, at least
 ``min_pass`` of those within ``rtol * |ref| + atol``, at least ``min_offgrid`` of the points
-off the grid, and no extrapolation. The tolerances in DEFAULT_TOLERANCES are proposals.
+off the grid, and no extrapolation. id also passes a point within ID_GATE_REFERRED_V of gate
+voltage (|error| / gm_ref); the plain rate is reported beside it. A separate sizing check
+compares id at the reference's gm/ID (see sizing_check). The table is read with reader E
+unless another is asked for. The tolerances in DEFAULT_TOLERANCES are proposals.
 """
 from __future__ import annotations
 
@@ -49,16 +52,35 @@ CRITERIA = {"min_points": 20, "min_coverage": 0.98, "min_pass": 0.95, "min_offgr
 # entries (cds, csd) are judged against the matrix scale, which also scales with W.
 CAP_ATOL_REL_CGG = 0.005
 # On-grid points must reproduce a direct operating point: rtol here, with atol 1e-3 of the
-# quantity's tolerance, or 10 * the simulator's abstol for the currents id and ig.
+# quantity's tolerance, or a fixed ON_GRID_CURRENT_ATOL for the currents id and ig (10 x abstol
+# until 2026-12-25; with abstol = 1e-12 that allowed 1 % at 1 nA, while abstol moved currents
+# by at most 1.6e-14 A).
 ON_GRID_RTOL = 1e-6
+ON_GRID_CURRENT_ATOL = 1e-13
+# id: a point also passes if |id_table - id_ref| / gm_ref <= this (gm_ref > 0).
+ID_GATE_REFERRED_V = 1e-3
+# Sizing check: at each off-grid point with id_ref, gm_ref > 0, solve the table's vgs for the
+# reference gm/ID at the same l, vsb and vds, on the branch above the curve's gm/ID peak, and
+# compare id there with id_ref. Gated only in saturation (vds >= vdsat_ref) and where the
+# target is at most peak_fraction of the peak; the peak is taken where id > id_floor only
+# (id crosses zero at low vgs). Points with no solution count as misses.
+SIZING = {"rtol": 0.01, "peak_fraction": 0.8, "id_floor": 1e-9, "vgs_step": 1e-2, "bisection_steps": 30,
+          "gate": "saturation (vds >= vdsat_ref) and target <= peak_fraction * peak",
+          "branch": "first crossing above the gm/ID peak", "no_solution": "miss",
+          "min_pass": CRITERIA["min_pass"], "min_points": CRITERIA["min_points"]}
 
 
 def protocol() -> dict:
     """Everything that fixes a holdout verdict except the seed; hashed into every report."""
-    from .interp import AUTO, AUTO_DEFAULT
+    from .interp import AUTO, AUTO_DEFAULT, DEFAULT_READER, reader_spec
 
     return {"tolerances": {k: list(v) for k, v in sorted(DEFAULT_TOLERANCES.items())},
             "criteria": dict(CRITERIA), "cap_atol_rel_cgg": CAP_ATOL_REL_CGG, "on_grid_rtol": ON_GRID_RTOL,
+            "on_grid_current_atol": ON_GRID_CURRENT_ATOL,
+            "id_gate_referred": {"v": ID_GATE_REFERRED_V,
+                                 "rule": "pass if within rtol*|ref| + atol, or |id_t - id_ref| / gm_ref <= v "
+                                         "with gm_ref > 0; the plain rate is reported"},
+            "sizing": dict(SIZING), "reader": reader_spec(DEFAULT_READER),
             "auto": {k: list(v) for k, v in sorted(AUTO.items())}, "auto_default": list(AUTO_DEFAULT),
             "sampling": {"on_grid_fraction": 0.1, "margin": 0.15},
             # The table-side rules that decide which points are compared at all.
@@ -213,15 +235,24 @@ def region_labels(ref: dict) -> np.ndarray:
 
 
 def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = None,
-            criteria: dict | None = None, method: str = "auto", current_atol: float | None = None) -> dict:
+            criteria: dict | None = None, method: str = "auto", current_atol: float | None = None,
+            reader: str | None = None) -> dict:
+    """Score the table against the reference at the holdout points. Overriding tolerances,
+    criteria, method, reader or the on-grid current allowance drops the protocol hash."""
+    from .interp import DEFAULT_READER
+
+    reader = reader or DEFAULT_READER
+    default = (tolerances is None and criteria is None and current_atol is None and method == "auto"
+               and reader == DEFAULT_READER)
+    cur_atol = ON_GRID_CURRENT_ATOL if current_atol is None else float(current_atol)
     tol = dict(DEFAULT_TOLERANCES, **(tolerances or {}))
     crit = dict(CRITERIA, **(criteria or {}))
     regions = region_labels(ref)
     sat = np.where(pts["vds"] >= ref["vdsat"], "sat", "triode")
     n = len(pts["l"])
     offgrid_share = float(np.mean(~pts["on_grid"]))
-    report = {"n_points": n, "offgrid_share": offgrid_share, "method": method, "criteria": crit,
-              "protocol_sha256": protocol_hash() if tolerances is None and criteria is None else None,
+    report = {"n_points": n, "offgrid_share": offgrid_share, "method": method, "reader": reader, "criteria": crit,
+              "protocol_sha256": protocol_hash() if default else None,
               "tolerances": {k: list(v) for k, v in tol.items()}, "quantities": {}, "on_grid": {}}
     inside = np.ones(n, bool)
     for a in schema.AXES:
@@ -232,7 +263,7 @@ def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = 
     for name in table.data:
         if name in schema.MASKS or name not in ref or name not in tol:
             continue
-        got = table.lookup(name, pts["l"], pts["vsb"], pts["vds"], pts["vgs"], method=method)
+        got = table.lookup(name, pts["l"], pts["vsb"], pts["vds"], pts["vgs"], method=method, reader=reader)
         r = np.asarray(ref[name], float)
         rtol, atol = tol[name]
         atol_v = np.full(n, float(atol))
@@ -242,6 +273,11 @@ def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = 
         covered = valid & np.isfinite(got)
         err = np.abs(got - r)
         ok = covered & (err <= rtol * np.abs(r) + atol_v)
+        ok_plain = ok
+        if name == "id" and "gm" in ref:
+            gmr = np.asarray(ref["gm"], float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ok = ok | (covered & (gmr > 0) & (err / gmr <= ID_GATE_REFERRED_V))
         with np.errstate(divide="ignore", invalid="ignore"):
             rel = err / np.abs(r)
         off = ~pts["on_grid"]
@@ -249,6 +285,8 @@ def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = 
         cov = float(covered[off].sum() / max(1, n_valid))
         pas = float(ok[off & covered].mean()) if (off & covered).any() else 0.0
         q = {"n": n_valid, "coverage": cov, "pass": pas,
+             **({"pass_plain": float(ok_plain[off & covered].mean()) if (off & covered).any() else 0.0}
+                if ok_plain is not ok else {}),
              "median_rel": _pct(rel[off & covered], 50), "p95_rel": _pct(rel[off & covered], 95),
              "max_rel": _pct(rel[off & covered], 100), "by_region": {}, "worst": []}
         for reg in ("off", "weak", "moderate", "strong"):
@@ -257,23 +295,118 @@ def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = 
                 if sel.any():
                     q["by_region"][f"{reg}/{vr}"] = {"n": int(sel.sum()), "pass": float(ok[sel].mean()),
                                                      "p95_rel": _pct(rel[sel], 95)}
+                    if ok_plain is not ok:
+                        q["by_region"][f"{reg}/{vr}"]["pass_plain"] = float(ok_plain[sel].mean())
         bad = np.flatnonzero(off & covered & ~ok)
         bad = bad[np.argsort(-rel[bad])][:5]
         q["worst"] = [{"l": float(pts["l"][k]), "vsb": float(pts["vsb"][k]), "vds": float(pts["vds"][k]),
                        "vgs": float(pts["vgs"][k]), "table": float(got[k]), "ref": float(r[k]),
                        "rel": float(rel[k]), "region": str(regions[k])} for k in bad]
         on = pts["on_grid"] & covered
-        og_atol = current_atol if (name in ("id", "ig") and current_atol is not None) else 1e-3 * atol
-        og_ok = bool(np.all(err[on] <= ON_GRID_RTOL * np.abs(r[on]) + og_atol)) if on.any() else True
+        og_atol = cur_atol if name in ("id", "ig") else 1e-3 * atol
+        og_bad = on & ~(err <= ON_GRID_RTOL * np.abs(r) + og_atol)
+        og_ok = not bool(og_bad.any())
         if on.any():
             report["on_grid"][name] = {"n": int(on.sum()), "max_rel": _pct(rel[on], 100),
-                                       "max_abs": float(np.max(err[on])), "atol": og_atol, "pass": og_ok}
+                                       "max_abs": float(np.max(err[on])), "atol": og_atol, "pass": og_ok,
+                                       "failed": [{"l": float(pts["l"][k]), "vsb": float(pts["vsb"][k]),
+                                                   "vds": float(pts["vds"][k]), "vgs": float(pts["vgs"][k]),
+                                                   "table": float(got[k]), "ref": float(r[k]),
+                                                   "abs": float(err[k])} for k in np.flatnonzero(og_bad)]}
         q["accepted"] = bool(n_valid >= crit["min_points"] and cov >= crit["min_coverage"]
                              and pas >= crit["min_pass"] and og_ok)
         overall &= q["accepted"]
         report["quantities"][name] = q
+    if all(k in ref for k in ("id", "gm", "vdsat")) and "id" in table.data and "gm" in table.data:
+        report["sizing"] = sizing_check(table, pts, ref, reader=reader, method=method)
+        overall &= report["sizing"]["accepted"]
     report["accepted"] = bool(overall)
     return report
+
+
+def sizing_check(table: LookupTable, pts: dict, ref: dict, reader: str | None = None,
+                 method: str = "auto") -> dict:
+    """id at the reference's gm/ID: see SIZING. Off-grid points only."""
+    p = SIZING
+    look = lambda name, *a: table.lookup(name, *a, method=method, **({"reader": reader} if reader else {}))
+    idr, gmr = np.asarray(ref["id"], float), np.asarray(ref["gm"], float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        target = gmr / idr
+    off = ~np.asarray(pts["on_grid"], bool)
+    has = off & (idr > 0) & (gmr > 0) & np.isfinite(target)
+    with np.errstate(invalid="ignore"):
+        sat = np.asarray(pts["vds"], float) >= np.asarray(ref["vdsat"], float)
+    vg = np.asarray(table.axes["vgs"], float)
+    grid = np.arange(vg[0], vg[-1], p["vgs_step"])
+    grid = np.append(grid[grid < vg[-1] - 1e-12], vg[-1])
+    idx = np.flatnonzero(has)
+    m = idx.size
+    peak = np.full(pts["l"].shape, np.nan)
+    vstar = np.full(pts["l"].shape, np.nan)
+    id_t = np.full(pts["l"].shape, np.nan)
+    if m:
+        at = lambda a: np.asarray(pts[a], float)[idx][:, None]
+        args = (at("l"), at("vsb"), at("vds"), grid[None, :])
+        i_c, g_c = look("id", *args), look("gm", *args)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            gmid = np.where(i_c > p["id_floor"], g_c / i_c, np.nan)
+        anyv = np.any(np.isfinite(gmid), axis=1)
+        kpk = np.argmax(np.where(np.isfinite(gmid), gmid, -np.inf), axis=1)
+        pk = np.where(anyv, gmid[np.arange(m), kpk], np.nan)
+        peak[idx] = pk
+        g = target[idx]
+        col = np.arange(grid.size)[None, :]
+        with np.errstate(invalid="ignore"):
+            cross = (col > kpk[:, None]) & (gmid <= g[:, None])
+        j = np.argmax(cross, axis=1)
+        found = anyv & cross.any(axis=1) & (g <= pk)
+        jm = np.maximum(j - 1, 0)
+        with np.errstate(invalid="ignore"):
+            found &= np.isfinite(gmid[np.arange(m), jm]) & (gmid[np.arange(m), jm] > g)
+        if found.any():
+            k = np.flatnonzero(found)
+            lo, hi = grid[jm[k]], grid[j[k]]
+            sub = tuple(np.asarray(pts[a], float)[idx[k]] for a in ("l", "vsb", "vds"))
+            for _ in range(p["bisection_steps"]):
+                mid = 0.5 * (lo + hi)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    f = look("gm", *sub, mid) / look("id", *sub, mid) - g[k]
+                above = f > 0
+                lo, hi = np.where(above, mid, lo), np.where(above, hi, mid)
+            v = 0.5 * (lo + hi)
+            vstar[idx[k]] = v
+            id_t[idx[k]] = look("id", *sub, v)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = np.abs(id_t - idr) / idr
+        gated = has & sat & np.isfinite(peak) & (target <= p["peak_fraction"] * peak)
+    solved = np.isfinite(id_t)
+    ok = solved & (rel <= p["rtol"])
+    ng = int(gated.sum())
+    pas = float(ok[gated].mean()) if ng else 0.0
+    ungated = has & ~gated
+    regions = region_labels(ref)
+    out = {"n_target": int(has.sum()), "n_gated": ng, "pass": pas,
+           "no_solution_gated": int((gated & ~solved).sum()),
+           "p95_rel_gated": _pct(rel[gated & solved], 95), "max_rel_gated": _pct(rel[gated & solved], 100),
+           "ungated": {"n": int(ungated.sum()), "solved": int((ungated & solved).sum()),
+                       "pass_of_solved": float(ok[ungated & solved].mean()) if (ungated & solved).any() else None,
+                       "triode": int((ungated & ~sat).sum()),
+                       "above_peak_fraction": int((ungated & sat & np.isfinite(peak)).sum()),
+                       "no_peak": int((has & ~np.isfinite(peak)).sum())},
+           "by_region": {}, "worst": []}
+    for reg in ("off", "weak", "moderate", "strong"):
+        sel = gated & (regions == reg)
+        if sel.any():
+            out["by_region"][reg] = {"n": int(sel.sum()), "pass": float(ok[sel].mean()),
+                                     "no_solution": int((sel & ~solved).sum())}
+    bad = np.flatnonzero(gated & ~ok)
+    bad = bad[np.argsort(-np.where(np.isfinite(rel[bad]), rel[bad], np.inf))][:5]
+    out["worst"] = [{"l": float(pts["l"][k]), "vsb": float(pts["vsb"][k]), "vds": float(pts["vds"][k]),
+                     "vgs_ref": float(pts["vgs"][k]), "vgs_table": float(vstar[k]), "gmid_ref": float(target[k]),
+                     "peak": float(peak[k]), "id_table": float(id_t[k]), "id_ref": float(idr[k]),
+                     "rel": float(rel[k]), "region": str(regions[k])} for k in bad]
+    out["accepted"] = bool(ng >= p["min_points"] and pas >= p["min_pass"])
+    return out
 
 
 def _pct(x: np.ndarray, p: float) -> float | None:
@@ -283,7 +416,7 @@ def _pct(x: np.ndarray, p: float) -> float | None:
 
 def format_report(rep: dict) -> str:
     lines = [f"holdout: {rep['n_points']} points, off-grid share {rep['offgrid_share']:.2f}, "
-             f"extrapolated {rep['extrapolated_points']}, method {rep['method']}",
+             f"extrapolated {rep['extrapolated_points']}, reader {rep.get('reader', 'A')}, method {rep['method']}",
              f"{'qty':6s} {'n':>4s} {'cover':>6s} {'pass':>6s} {'med rel':>9s} {'p95 rel':>9s} "
              f"{'max rel':>9s} {'on-grid max rel':>16s}  verdict"]
     for name, q in rep["quantities"].items():
@@ -292,6 +425,19 @@ def format_report(rep: dict) -> str:
         lines.append(f"{name:6s} {q['n']:4d} {q['coverage']:6.3f} {q['pass']:6.3f} {f(q['median_rel'])} "
                      f"{f(q['p95_rel'])} {f(q['max_rel'])} {f(og):>16s}  "
                      f"{'ACCEPT' if q['accepted'] else 'REJECT'}")
+    q = rep["quantities"].get("id", {})
+    if "pass_plain" in q:
+        lines.append(f"id: pass {q['pass']:.3f} with the {ID_GATE_REFERRED_V * 1e3:g} mV gate-referred rule, "
+                     f"plain 1 % rule {q['pass_plain']:.3f}; by region (rule / plain): " + "; ".join(
+                         f"{k} {v['pass']:.3f} / {v['pass_plain']:.3f} (n {v['n']})" for k, v in q["by_region"].items()))
+    sz = rep.get("sizing")
+    if sz:
+        u = sz["ungated"]
+        lines.append(f"sizing (id at fixed gm/ID, {SIZING['rtol']:.0%}): gated {sz['n_gated']}, pass {sz['pass']:.3f}, "
+                     f"no solution {sz['no_solution_gated']}, p95 {sz['p95_rel_gated']}  "
+                     f"{'ACCEPT' if sz['accepted'] else 'REJECT'}; not gated {u['n']} (triode {u['triode']}, "
+                     f"above {SIZING['peak_fraction']} of peak {u['above_peak_fraction']}, no peak {u['no_peak']}), "
+                     f"pass of solved {u['pass_of_solved']}")
     bad_og = [k for k, v in rep["on_grid"].items() if not v.get("pass", True)]
     if bad_og:
         lines.append("on-grid gate failed: " + ", ".join(bad_og))
@@ -304,7 +450,6 @@ def validate(cfg: NgspiceConfig, table: LookupTable, workdir: str | Path, n: int
              chunk_size: int = 40, skip_run: bool = False, table_sha256: str | None = None, **kw) -> dict:
     pts = sample_points(table.axes, n, seed)
     ref = simulate(cfg, workdir, pts, chunk_size, skip_run)
-    kw.setdefault("current_atol", 10.0 * float(cfg.options.get("abstol", 1e-12)))
     rep = compare(table, pts, ref, **kw)
     rep["seed"] = seed
     rep["runs"] = ref.pop("_runs")

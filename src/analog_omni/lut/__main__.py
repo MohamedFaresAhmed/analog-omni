@@ -57,7 +57,9 @@ def main(argv=None) -> int:
     v.add_argument("--seed", type=int, required=True,
                    help="holdout seed; keep a ledger: seeds used while choosing methods are not evidence")
     v.add_argument("--chunk", type=int, default=40)
-    v.add_argument("--method", default="auto")
+    v.add_argument("--reader", choices=("E", "A"), default="E",
+                   help="table reader: E (default) or A (the earlier multilinear reader, for comparison)")
+    v.add_argument("--method", default="auto", help="reader A only: linear, pchip, pchip-log or auto")
     v.add_argument("--skip-run", action="store_true")
     v.add_argument("--jobs", type=int, default=None)
     dchk = sub.add_parser("derivcheck", help="compare gm, gds, gmb with fine central differences of id")
@@ -112,7 +114,7 @@ def main(argv=None) -> int:
         table = LookupTable.load(args.table)
         sha = hashlib.sha256(Path(args.table).read_bytes()).hexdigest()
         rep = validate(cfg, table, args.workdir, n=args.n, seed=args.seed, chunk_size=args.chunk,
-                       skip_run=args.skip_run, method=args.method, table_sha256=sha)
+                       skip_run=args.skip_run, method=args.method, reader=args.reader, table_sha256=sha)
         print(format_report(rep))
         return 0 if rep["accepted"] else 1
     from .ngspice import NgspiceConfig, build

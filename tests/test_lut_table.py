@@ -102,7 +102,7 @@ def test_lookup_on_grid_nodes_is_exact():
     i = (2, 1, 3, 5)
     pt = [AXES[a][k] for a, k in zip(schema.AXES, i)]
     for method in ("linear", "pchip", "pchip-log"):
-        got = t.lookup("id", *pt, method=method)
+        got = t.lookup("id", *pt, method=method, reader="A")
         assert got == pytest.approx(t.data["id"][i], rel=1e-12)
 
 
@@ -123,7 +123,7 @@ def test_linear_axes_are_exact_for_linear_functions():
     vds = rng.uniform(0, 1.2, n)
     vgs = rng.uniform(0, 1.2, n)
     l = np.full(n, 0.2e-6)
-    got = t.lookup("gm", l, vsb, vds, vgs, method="linear")
+    got = t.lookup("gm", l, vsb, vds, vgs, method="linear", reader="A")
     ref = 1e-6 * (1 + vgs) * (1 + 0.1 * vds) * (1 + 0.05 * vsb) * 5.0
     np.testing.assert_allclose(got, ref, rtol=1e-12)
 
@@ -179,10 +179,10 @@ def test_pchip_log_blends_in_log_space_across_axes():
     vsb = np.array([0.1, 0.45, 0.2])
     vds = AXES["vds"][[1, 3, 5]]
     vgs = np.array([0.33, 0.71, 1.02])
-    got = t.lookup("id", l, vsb, vds, vgs, method="pchip-log")
+    got = t.lookup("id", l, vsb, vds, vgs, method="pchip-log", reader="A")
     ref = 1e-6 * np.exp(5 * vgs) * (1 + 0.1 * vds) * np.exp(-vsb) * (1e-6 / l)
     np.testing.assert_allclose(got, ref, rtol=1e-10)
-    assert np.max(np.abs(t.lookup("id", l, vsb, vds, vgs, method="pchip") / ref - 1)) > 1e-3
+    assert np.max(np.abs(t.lookup("id", l, vsb, vds, vgs, method="pchip", reader="A") / ref - 1)) > 1e-3
 
 
 def test_auto_method_per_quantity():
@@ -220,12 +220,14 @@ def test_holdout_compare_gates():
     f = lambda: 1e-6 * (1 + pts["vgs"]) * (1 + 0.1 * pts["vds"]) * (1 + 0.05 * pts["vsb"]) * (1e-6 / pts["l"])
     idf = 1e-6 * np.exp(5 * pts["vgs"]) * (1 + 0.1 * pts["vds"]) * np.exp(-pts["vsb"]) * (1e-6 / pts["l"])
     ref = {"gm": f(), "cgg": f(), "id": idf, "vdsat": np.full(200, 0.2)}
-    rep = compare(t, pts, ref, current_atol=1e-11)
+    rep = compare(t, pts, ref)
     assert rep["quantities"]["gm"]["accepted"] and rep["on_grid"]["gm"]["pass"]
     assert rep["offgrid_share"] == pytest.approx(0.9) and rep["extrapolated_points"] == 0
-    assert len(rep["protocol_sha256"]) == 64
+    assert len(rep["protocol_sha256"]) == 64 and rep["reader"] == "E"
+    assert compare(t, pts, ref, current_atol=1e-11)["protocol_sha256"] is None    # overrides drop the hash
+    assert compare(t, pts, ref, reader="A")["protocol_sha256"] is None
     bad = dict(ref, gm=ref["gm"] * np.where(pts["on_grid"], 1 + 1e-4, 1.0))  # on-grid mismatch only
-    rep = compare(t, pts, bad, current_atol=1e-11)
+    rep = compare(t, pts, bad)
     assert not rep["on_grid"]["gm"]["pass"] and not rep["quantities"]["gm"]["accepted"]
 
 
@@ -242,15 +244,20 @@ def test_noise_quality_band_rules():
     assert white[0] == pytest.approx(1 / (1 + 1e-3)) and white[2] == pytest.approx(0.5)
 
 
-def test_lookup_with_scheme_routes_to_the_local_reader():
-    from analog_omni.lut.interp import Scheme
+def test_reader_e_is_the_default_and_a_stays_selectable():
     t = make_table()
-    sch = Scheme(vds="pchip", l="pchip", vsb="pchip")
     i = (2, 1, 3, 5)
     pt = [AXES[a][k] for a, k in zip(schema.AXES, i)]
     for name in ("id", "gm", "cgg", "ig"):
-        assert t.lookup(name, *pt, scheme=sch) == pytest.approx(t.data[name][i], rel=1e-12)
+        for reader in ("E", "A"):
+            assert t.lookup(name, *pt, reader=reader) == pytest.approx(t.data[name][i], rel=1e-12)
     vgs = np.linspace(0.05, 1.15, 23)
-    l, vsb, vds = AXES["l"][1], AXES["vsb"][1], AXES["vds"][2]
+    l, vsb = AXES["l"][1], AXES["vsb"][1]
+    vds = AXES["vds"][2]
     ref = 1e-6 * np.exp(5 * vgs) * (1 + 0.1 * vds) * np.exp(-vsb) * (1e-6 / l)
-    np.testing.assert_allclose(t.lookup("id", l, vsb, vds, vgs, scheme=sch), ref, rtol=1e-10)
+    for reader in ("E", "A"):   # exponential in vgs: exact in log for both readers
+        np.testing.assert_allclose(t.lookup("id", l, vsb, vds, vgs, reader=reader), ref, rtol=1e-10)
+    with pytest.raises(ValueError):
+        t.lookup("id", l, vsb, vds, vgs, method="linear")          # method belongs to reader A
+    with pytest.raises(ValueError):
+        t.lookup("id", l, vsb, vds, vgs, reader="B")

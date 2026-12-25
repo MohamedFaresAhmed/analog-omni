@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 
 from . import schema
-from .interp import Scheme, interpolate, lookup_local, method_for
+from .interp import (DEFAULT_READER, RATIO_QUANTITIES, READERS, _bracket, interpolate, method_for,
+                     read_e)
 
 
 class TableError(ValueError):
@@ -143,41 +144,68 @@ class LookupTable:
 
     # ----------------------------------------------------------- interpolate
     def lookup(self, name: str, l, vsb, vds, vgs, method: str = "auto", l_scale: str = "auto",
-               scheme: Scheme | None = None):
+               reader: str = DEFAULT_READER):
         """Interpolate ``name`` at the given points (arrays broadcast together).
 
-        Multilinear in l (on log(l) by default), vsb and vds; along vgs ``method`` is
-        "linear", "pchip" or "pchip-log" (log(y) throughout where all values involved are
-        positive, see interp). "auto" (method and l_scale) takes the per-quantity choice
-        in interp.AUTO. Points outside the grid, or next to a point whose mask is
-        false, return NaN; ``status`` says which.
-
-        With ``scheme`` (interp.Scheme) the local-stencil reader is used instead: per-axis
-        linear or PCHIP, log decided per point on its own stencil (for quantities whose
-        "auto" method is "pchip-log"), and the vds ratio for id and gm. ``status`` does not
-        yet follow the wider stencil.
+        reader "E" (default, interp.read_e): PCHIP on the local 4-node stencil of every axis,
+        log decided per point on its own stencil for quantities whose "auto" method is
+        "pchip-log", and the vds ratio for id and gm; ``method`` must stay "auto".
+        reader "A": multilinear in l (log(l) by default), vsb and vds; along vgs ``method`` is
+        "linear", "pchip" or "pchip-log" (see interp). "auto" (method and l_scale) takes the
+        per-quantity choice in interp.AUTO. Points outside the grid, or whose stencil holds a
+        point whose mask is false, return NaN; ``status`` says which.
         """
+        if reader not in READERS:
+            raise ValueError(f"reader must be one of {READERS}")
+        if name in schema.MASKS:
+            raise KeyError(f"{name!r} is a mask, not a quantity")
         if name in self.data:
             values = self.data[name]
         elif name in self.native:
             values = self.native[name]
         else:
             raise KeyError(name)
-        if name in schema.MASKS:
-            raise KeyError(f"{name!r} is a mask, not a quantity")
+        if reader == "E":
+            if method != "auto":
+                raise ValueError("method applies to reader 'A' only; reader 'E' fixes it per quantity")
+            m, ls = method_for(name, "auto", l_scale)
+            data = self.data if name in self.data else {name: values}
+            return read_e(self.axes, data, name, l, vsb, vds, vgs, allow_log=(m == "pchip-log"), l_scale=ls)
         m, ls = method_for(name, method, l_scale)
-        if scheme is not None:
-            data = dict(self.data)
-            data.setdefault(name, values)
-            return lookup_local(self.axes, data, name, l, vsb, vds, vgs, scheme,
-                                allow_log=(m == "pchip-log"), l_scale=ls)
         return interpolate(self.axes, values, l, vsb, vds, vgs, method=m, l_scale=ls)
 
-    def status(self, l, vsb, vds, vgs, mask: str = "ok") -> np.ndarray:
-        """Per point: 0 usable, 1 outside the grid, 2 a neighbouring grid point is masked out."""
-        inside = interpolate(self.axes, np.ones(self.shape), l, vsb, vds, vgs, method="linear")
-        okf = interpolate(self.axes, self.data[mask].astype(float), l, vsb, vds, vgs, method="linear")
-        out = np.zeros(np.shape(inside), dtype=np.int8)
-        out[np.isnan(inside)] = 1
-        out[~np.isnan(inside) & (okf < 1.0 - 1e-12)] = 2
+    def status(self, l, vsb, vds, vgs, mask: str = "ok", name: str | None = None,
+               reader: str = DEFAULT_READER) -> np.ndarray:
+        """Per point: 0 usable, 1 outside the grid, 2 the reader's stencil holds a masked point.
+
+        With ``name``, the mask is that quantity's own (ok_noise for noise quantities, else ok)
+        and the stencil is the one lookup(name) uses, the vds ratio included, so the result is
+        non-zero exactly where lookup(name) returns NaN. Without it, ``mask`` is used with the
+        stencil of a quantity read without the ratio.
+        """
+        if reader not in READERS:
+            raise ValueError(f"reader must be one of {READERS}")
+        if name is not None:
+            mask = "ok_noise" if name in schema.NOISE_QUANTITIES else "ok"
+        probe = np.where(np.asarray(self.data[mask], bool), 1.0, np.nan)
+        pts = np.broadcast_arrays(*(np.asarray(v, dtype=np.float64) for v in (l, vsb, vds, vgs)))
+        inside = np.ones(pts[0].shape, dtype=bool)
+        for a, p in zip(schema.AXES, pts):
+            x = np.asarray(self.axes[a], dtype=np.float64)
+            pp = np.log(p) if (a == "l" and np.all(x > 0)) else p
+            xx = np.log(x) if (a == "l" and np.all(x > 0)) else x
+            with np.errstate(divide="ignore", invalid="ignore"):
+                inside &= _bracket(xx, pp.ravel())[2].reshape(p.shape)
+        if reader == "E":
+            if name in RATIO_QUANTITIES:
+                got = read_e(self.axes, {name: probe, "gds": probe}, name, *pts, allow_log=False,
+                             l_scale=method_for(name, "auto")[1])
+            else:
+                ls = method_for(name, "auto")[1] if name is not None else "log"
+                got = read_e(self.axes, {"q": probe}, "q", *pts, allow_log=False, l_scale=ls)
+        else:
+            got = interpolate(self.axes, probe, *pts, method="linear")
+        out = np.zeros(pts[0].shape, dtype=np.int8)
+        out[~inside] = 1
+        out[inside & np.isnan(got)] = 2
         return out

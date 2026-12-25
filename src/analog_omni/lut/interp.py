@@ -10,6 +10,10 @@ log-L axis for everything except the quantities that change sign (ig, cds, csd),
 "pchip" on a linear-L axis. PCHIP follows Fritsch and Carlson (monotone, no overshoot), with the
 same three-point end conditions SciPy's PchipInterpolator uses. Points outside the grid,
 on any axis, give NaN: the tables are never extrapolated.
+
+That multilinear reader is reader "A". The default is reader "E" (read_e, end of this
+module): PCHIP on a local stencil along every axis, log decided per point, and a vds ratio
+for id and gm. A stays selectable for comparison.
 """
 from __future__ import annotations
 
@@ -158,42 +162,41 @@ def interpolate(axes, values, l, vsb, vds, vgs, method: str = "pchip-log", l_sca
     return result.reshape(out_shape)
 
 
-# ----------------------------------------------------------- local-stencil scheme
-# Interpolation task of 2026-12-25 (phase 1 step 2). Each axis is either "linear" (2 nodes) or
-# "pchip" (the Fritsch-Carlson slopes of the 4 nodes around the point, which equal the slopes of
-# a PCHIP through the whole axis, end conditions included). One-dimensional passes in the
-# order vgs, vds, vsb, l. Log or linear is decided per query point, on the values the point's
-# own stencil uses: log(y) where all of them are positive, y elsewhere. With vds_ratio, id and
-# gm are interpolated as id0 + vds * r, r = (y - y0)/vds, whose limit at vds = 0 is gds(vds=0)
-# for id and d gds(vds=0)/d vgs for gm; this needs a vds axis that starts at 0.
-AXIS_METHODS = ("linear", "pchip")
+# ------------------------------------------------------------------ reader E
+# Interpolation task of 2026-12-25 (phase 1 step 2), variant E of its ablation, chosen by
+# Mohamed the same day; variants B to D survive only in commit a3ab9d0. Every axis uses
+# PCHIP on the 4 nodes around the point; their Fritsch-Carlson slopes equal those of a PCHIP
+# through the whole axis, end conditions included. One-dimensional passes in the order vgs,
+# vds, vsb, l. Log or linear is decided per query point, on the values the point's own
+# stencil uses: log(y) where all of them are positive, y elsewhere. id and gm are read as
+# y0 + vds * r, r = (y - y0)/vds, y0 = y at vds = 0, whose limit at vds = 0 is gds(vds=0) for
+# id and d gds(vds=0)/d vgs for gm. The ratio needs a vds axis that starts at 0; without one,
+# id and gm are read like the other quantities.
+READERS = ("E", "A")
+DEFAULT_READER = "E"
 RATIO_QUANTITIES = ("id", "gm")
 
 
-class Scheme:
-    """Per-axis methods and the vds ratio for interpolate_local (immutable)."""
-
-    __slots__ = ("vgs", "vds", "vsb", "l", "vds_ratio")
-
-    def __init__(self, vgs: str = "pchip", vds: str = "linear", vsb: str = "linear", l: str = "linear",
-                 vds_ratio: bool = True):
-        for a, m in (("vgs", vgs), ("vds", vds), ("vsb", vsb), ("l", l)):
-            if m not in AXIS_METHODS:
-                raise ValueError(f"{a}: method must be one of {AXIS_METHODS}")
-            object.__setattr__(self, a, m)
-        object.__setattr__(self, "vds_ratio", bool(vds_ratio))
-
-    def __setattr__(self, *_):
-        raise AttributeError("Scheme is immutable")
-
-    def __repr__(self):
-        return (f"Scheme(vgs={self.vgs!r}, vds={self.vds!r}, vsb={self.vsb!r}, l={self.l!r}, "
-                f"vds_ratio={self.vds_ratio})")
+def reader_spec(reader: str = DEFAULT_READER) -> dict:
+    """What fixes a reader's result, for the holdout protocol."""
+    if reader == "A":
+        return {"name": "A", "vgs": "per AUTO (pchip or pchip-log)", "l_vsb_vds": "multilinear",
+                "log_rule": "whole vgs row of each of the 8 corners positive"}
+    if reader == "E":
+        return {"name": "E", "axes": "pchip on every axis, 4-node local stencil", "pass_order": "vgs, vds, vsb, l",
+                "log_rule": "per point: all values its stencil uses positive (quantities whose AUTO method "
+                            "is pchip-log), on the transformed quantity",
+                "vds_ratio": list(RATIO_QUANTITIES),
+                "ratio_limit": "id: gds(vds=0); gm: d gds(vds=0)/d vgs, central difference of log gds "
+                               "where its 3 nodes are positive, else of gds",
+                "nan_rule": "NaN outside the grid or where a value the stencil uses is NaN"}
+    raise ValueError(f"reader must be one of {READERS}")
 
 
-def _local_axis(x: np.ndarray, p: np.ndarray, method: str):
-    """Stencil of 4 node indices (i-1 .. i+2, clipped) per point, the positions the method uses,
-    the fraction t in [x_i, x_i+1], and whether the point is inside the axis."""
+def _local_axis(x: np.ndarray, p: np.ndarray):
+    """Stencil of 4 node indices (i-1 .. i+2, clipped) per point, the positions PCHIP uses,
+    the fraction t in [x_i, x_i+1], whether the point is inside, and the node coordinates.
+    On a node (t = 0 or 1) only that node is used, so nodes are reproduced exactly."""
     n = x.size
     if n == 1:
         inside = np.isclose(p, x[0], rtol=0.0, atol=1e-12 * max(1.0, abs(x[0])))
@@ -204,16 +207,9 @@ def _local_axis(x: np.ndarray, p: np.ndarray, method: str):
     i, t, inside = _bracket(x, p)
     raw = i[:, None] + np.arange(-1, 3)[None, :]
     idx = np.clip(raw, 0, n - 1)
-    exists = (raw >= 0) & (raw <= n - 1)
-    used = np.zeros(idx.shape, dtype=bool)
-    if method == "linear" or n == 2:
-        used[:, 1] = t < 1.0
-        used[:, 2] = t > 0.0
-    else:
-        used[:] = exists
-        at0, at1 = t == 0.0, t == 1.0
-        used[at0] = [False, True, False, False]
-        used[at1] = [False, False, True, False]
+    used = (raw >= 0) & (raw <= n - 1)
+    used[t == 0.0] = [False, True, False, False]
+    used[t == 1.0] = [False, False, True, False]
     return idx, used, t, inside, x[idx]
 
 
@@ -234,41 +230,36 @@ def _edge_slope(h0, h1, m0, m1):
     return np.where(clamp, 3.0 * m0, e)
 
 
-def _reduce_last(w: np.ndarray, t: np.ndarray, xs: np.ndarray, n: int, method: str) -> np.ndarray:
-    """Interpolate the last axis (4 stencil positions) of w, shape (m, ..., 4); t (m,), xs (m, 4)."""
+def _pchip_last(w: np.ndarray, t: np.ndarray, xs: np.ndarray, n: int) -> np.ndarray:
+    """PCHIP along the last axis (4 stencil positions) of w, shape (m, ..., 4); t (m,), xs (m, 4)."""
     extra = (1,) * (w.ndim - 2)
     tt = t.reshape((-1,) + extra)
     y0, y1, y2, y3 = w[..., 0], w[..., 1], w[..., 2], w[..., 3]
-    with np.errstate(invalid="ignore"):
-        lin = y1 + tt * (y2 - y1)
     if n == 1:
         return y1
-    if method == "linear" or n == 2:
-        out = lin
-    else:
-        x0, x1, x2, x3 = (xs[:, k].reshape((-1,) + extra) for k in range(4))
-        hm, h0, hp = x1 - x0, x2 - x1, x3 - x2
-        has_m, has_p = hm > 0, hp > 0
-        with np.errstate(divide="ignore", invalid="ignore"):
-            dm = (y1 - y0) / np.where(has_m, hm, 1.0)
-            d0 = (y2 - y1) / h0
-            dp = (y3 - y2) / np.where(has_p, hp, 1.0)
+    x0, x1, x2, x3 = (xs[:, k].reshape((-1,) + extra) for k in range(4))
+    hm, h0, hp = x1 - x0, x2 - x1, x3 - x2
+    has_m, has_p = hm > 0, hp > 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dm = (y1 - y0) / np.where(has_m, hm, 1.0)
+        d0 = (y2 - y1) / h0
+        dp = (y3 - y2) / np.where(has_p, hp, 1.0)
+        if n == 2:
+            s1 = s2 = d0
+        else:
             s1 = np.where(has_m, _interior_slope(hm, h0, dm, d0), _edge_slope(h0, hp, d0, dp))
             s2 = np.where(has_p, _interior_slope(h0, hp, d0, dp), _edge_slope(h0, hm, d0, dm))
-            t2, t3 = tt * tt, tt * tt * tt
-            out = ((2 * t3 - 3 * t2 + 1) * y1 + (t3 - 2 * t2 + tt) * h0 * s1
-                   + (-2 * t3 + 3 * t2) * y2 + (t3 - t2) * h0 * s2)
+        t2, t3 = tt * tt, tt * tt * tt
+        out = ((2 * t3 - 3 * t2 + 1) * y1 + (t3 - 2 * t2 + tt) * h0 * s1
+               + (-2 * t3 + 3 * t2) * y2 + (t3 - t2) * h0 * s2)
     out = np.where(tt == 0.0, y1, out)
     return np.where(tt == 1.0, y2, out)
 
 
-def interpolate_local(axes, values, l, vsb, vds, vgs, scheme: Scheme, allow_log: bool = True,
-                      l_scale: str = "log") -> np.ndarray:
-    """Interpolate values (l, vsb, vds, vgs) with per-axis local stencils (see Scheme).
-
-    NaN outside the grid, and wherever a value the point's stencil uses is NaN (masked).
-    With allow_log, a point whose used stencil values are all positive is interpolated in log.
-    """
+def _interpolate_local(axes, values, l, vsb, vds, vgs, allow_log: bool = True, l_scale: str = "log"):
+    """PCHIP on the local 4-node stencil of every axis; NaN outside the grid and wherever a value
+    the point's stencil uses is NaN. With allow_log, points whose used values are all positive
+    are interpolated in log."""
     if l_scale not in ("log", "linear"):
         raise ValueError("l_scale must be 'log' or 'linear'")
     values = np.asarray(values, dtype=np.float64)
@@ -282,13 +273,12 @@ def interpolate_local(axes, values, l, vsb, vds, vgs, scheme: Scheme, allow_log:
         with np.errstate(divide="ignore", invalid="ignore"):
             pl = np.log(pl)
     xs = (xl, np.asarray(axes["vsb"], float), np.asarray(axes["vds"], float), np.asarray(axes["vgs"], float))
-    methods = (scheme.l, scheme.vsb, scheme.vds, scheme.vgs)
     result = np.full(pl.size, np.nan)
     for start in range(0, pl.size, _CHUNK):
         sl = slice(start, start + _CHUNK)
-        info = [_local_axis(x, p[sl], m) for x, p, m in zip(xs, (pl, flat[1], flat[2], flat[3]), methods)]
+        info = [_local_axis(x, p[sl]) for x, p in zip(xs, (pl, flat[1], flat[2], flat[3]))]
         inside = info[0][3] & info[1][3] & info[2][3] & info[3][3]
-        (il, ul, _, _, _), (ib, ub, _, _, _), (id_, ud, _, _, _), (ig, ug, _, _, _) = info
+        (il, ul, *_), (ib, ub, *_), (id_, ud, *_), (ig, ug, *_) = info
         w = values[il[:, :, None, None, None], ib[:, None, :, None, None],
                    id_[:, None, None, :, None], ig[:, None, None, None, :]]
         used = (ul[:, :, None, None, None] & ub[:, None, :, None, None]
@@ -302,10 +292,9 @@ def interpolate_local(axes, values, l, vsb, vds, vgs, scheme: Scheme, allow_log:
             if np.any(use_log):
                 with np.errstate(divide="ignore", invalid="ignore"):
                     w = np.where(use_log[:, None, None, None, None], np.log(w), w)
-        # passes: vgs (axis 4), vds (3), vsb (2), l (1); each removes the last axis
-        for k in (3, 2, 1, 0):
+        for k in (3, 2, 1, 0):          # vgs, vds, vsb, l: each pass removes the last axis
             _, _, t, _, xk = info[k]
-            w = _reduce_last(w, t, xk, xs[k].size, methods[k])
+            w = _pchip_last(w, t, xk, xs[k].size)
         with np.errstate(over="ignore"):
             val = np.where(use_log, np.exp(w), w)
         result[sl] = np.where(inside & ~bad, val, np.nan)
@@ -314,8 +303,9 @@ def interpolate_local(axes, values, l, vsb, vds, vgs, scheme: Scheme, allow_log:
 
 def vds_ratio_tables(axes, data, name: str):
     """(y0, r): y at vds = 0 (shape (nl, nvsb, 1, nvgs)) and r = (y - y0)/vds, with its vds = 0
-    limit from gds(vds = 0): gds0 for id, d gds0/d vgs for gm (taken on log(gds0), which is
-    near linear in vgs in weak inversion, where gds0 > 0 along the whole row)."""
+    limit gds0 = gds(vds = 0) for id and d gds0/d vgs for gm. The derivative is a central
+    difference (second order at the ends) of log gds0, which is near linear in vgs in weak
+    inversion, wherever the 3 nodes it uses are positive, else of gds0 itself."""
     vds = np.asarray(axes["vds"], float)
     if vds.size < 2 or vds[0] != 0.0:
         raise ValueError("the vds ratio needs a vds axis that starts at 0")
@@ -332,22 +322,21 @@ def vds_ratio_tables(axes, data, name: str):
     else:
         vgs = np.asarray(axes["vgs"], float)
         plain = np.gradient(gds0, vgs, axis=-1, edge_order=2)
-        pos = np.all(gds0 > 0, axis=-1, keepdims=True)
         with np.errstate(divide="ignore", invalid="ignore"):
-            logd = gds0 * np.gradient(np.log(np.where(gds0 > 0, gds0, 1.0)), vgs, axis=-1, edge_order=2)
-        r[:, :, 0, :] = np.where(pos, logd, plain)
+            lg = np.log(np.where(gds0 > 0, gds0, np.nan))
+            logd = gds0 * np.gradient(lg, vgs, axis=-1, edge_order=2)
+        r[:, :, 0, :] = np.where(np.isfinite(logd), logd, plain)
     return y0, r
 
 
-def lookup_local(axes, data, name: str, l, vsb, vds, vgs, scheme: Scheme, allow_log: bool,
-                 l_scale: str) -> np.ndarray:
-    """interpolate_local for data[name], through the vds ratio where the scheme asks for it."""
+def read_e(axes, data, name: str, l, vsb, vds, vgs, allow_log: bool = True, l_scale: str = "log"):
+    """Reader E for data[name]; data must also hold gds when name is id or gm."""
     vds_ax = np.asarray(axes["vds"], float)
-    if scheme.vds_ratio and name in RATIO_QUANTITIES and vds_ax[0] == 0.0 and "gds" in data:
+    if name in RATIO_QUANTITIES and vds_ax.size > 1 and vds_ax[0] == 0.0 and "gds" in data:
         y0, r = vds_ratio_tables(axes, data, name)
         l_, vsb_, vds_, vgs_ = np.broadcast_arrays(*(np.asarray(v, float) for v in (l, vsb, vds, vgs)))
         axes0 = dict(axes, vds=np.array([0.0]))
-        base = interpolate_local(axes0, y0, l_, vsb_, np.zeros_like(vds_), vgs_, scheme, allow_log, l_scale)
-        rv = interpolate_local(axes, r, l_, vsb_, vds_, vgs_, scheme, allow_log, l_scale)
+        base = _interpolate_local(axes0, y0, l_, vsb_, np.zeros_like(vds_), vgs_, allow_log, l_scale)
+        rv = _interpolate_local(axes, r, l_, vsb_, vds_, vgs_, allow_log, l_scale)
         return base + vds_ * rv
-    return interpolate_local(axes, data[name], l, vsb, vds, vgs, scheme, allow_log, l_scale)
+    return _interpolate_local(axes, data[name], l, vsb, vds, vgs, allow_log, l_scale)
