@@ -240,3 +240,17 @@ def test_noise_quality_band_rules():
     np.testing.assert_allclose(fknee, 1e6)
     assert ok.tolist() == [True, True, False]
     assert white[0] == pytest.approx(1 / (1 + 1e-3)) and white[2] == pytest.approx(0.5)
+
+
+def test_lookup_with_scheme_routes_to_the_local_reader():
+    from analog_omni.lut.interp import Scheme
+    t = make_table()
+    sch = Scheme(vds="pchip", l="pchip", vsb="pchip")
+    i = (2, 1, 3, 5)
+    pt = [AXES[a][k] for a, k in zip(schema.AXES, i)]
+    for name in ("id", "gm", "cgg", "ig"):
+        assert t.lookup(name, *pt, scheme=sch) == pytest.approx(t.data[name][i], rel=1e-12)
+    vgs = np.linspace(0.05, 1.15, 23)
+    l, vsb, vds = AXES["l"][1], AXES["vsb"][1], AXES["vds"][2]
+    ref = 1e-6 * np.exp(5 * vgs) * (1 + 0.1 * vds) * np.exp(-vsb) * (1e-6 / l)
+    np.testing.assert_allclose(t.lookup("id", l, vsb, vds, vgs, scheme=sch), ref, rtol=1e-10)

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from . import schema
-from .interp import interpolate, method_for
+from .interp import Scheme, interpolate, lookup_local, method_for
 
 
 class TableError(ValueError):
@@ -142,7 +142,8 @@ class LookupTable:
         return table.validate() if validate else table
 
     # ----------------------------------------------------------- interpolate
-    def lookup(self, name: str, l, vsb, vds, vgs, method: str = "auto", l_scale: str = "auto"):
+    def lookup(self, name: str, l, vsb, vds, vgs, method: str = "auto", l_scale: str = "auto",
+               scheme: Scheme | None = None):
         """Interpolate ``name`` at the given points (arrays broadcast together).
 
         Multilinear in l (on log(l) by default), vsb and vds; along vgs ``method`` is
@@ -150,6 +151,11 @@ class LookupTable:
         positive, see interp). "auto" (method and l_scale) takes the per-quantity choice
         in interp.AUTO. Points outside the grid, or next to a point whose mask is
         false, return NaN; ``status`` says which.
+
+        With ``scheme`` (interp.Scheme) the local-stencil reader is used instead: per-axis
+        linear or PCHIP, log decided per point on its own stencil (for quantities whose
+        "auto" method is "pchip-log"), and the vds ratio for id and gm. ``status`` does not
+        yet follow the wider stencil.
         """
         if name in self.data:
             values = self.data[name]
@@ -160,6 +166,11 @@ class LookupTable:
         if name in schema.MASKS:
             raise KeyError(f"{name!r} is a mask, not a quantity")
         m, ls = method_for(name, method, l_scale)
+        if scheme is not None:
+            data = dict(self.data)
+            data.setdefault(name, values)
+            return lookup_local(self.axes, data, name, l, vsb, vds, vgs, scheme,
+                                allow_log=(m == "pchip-log"), l_scale=ls)
         return interpolate(self.axes, values, l, vsb, vds, vgs, method=m, l_scale=ls)
 
     def status(self, l, vsb, vds, vgs, mask: str = "ok") -> np.ndarray:
