@@ -60,7 +60,12 @@ def protocol() -> dict:
     return {"tolerances": {k: list(v) for k, v in sorted(DEFAULT_TOLERANCES.items())},
             "criteria": dict(CRITERIA), "cap_atol_rel_cgg": CAP_ATOL_REL_CGG, "on_grid_rtol": ON_GRID_RTOL,
             "auto": {k: list(v) for k, v in sorted(AUTO.items())}, "auto_default": list(AUTO_DEFAULT),
-            "sampling": {"on_grid_fraction": 0.1, "margin": 0.15}}
+            "sampling": {"on_grid_fraction": 0.1, "margin": 0.15},
+            # The table-side rules that decide which points are compared at all.
+            "noise": {"max_residual": NgspiceConfig.noise_max_residual,
+                      "min_white_dominance": NgspiceConfig.noise_min_white, "min_band_points": 6,
+                      "band_rule": "fmax >= 10 * fknee_fit where the band was truncated"},
+            "ok": "required quantities finite; optional ones (ig, vth, vdsat) never void ok"}
 
 
 def protocol_hash() -> str:
@@ -295,8 +300,8 @@ def format_report(rep: dict) -> str:
     return "\n".join(lines)
 
 
-def validate(cfg: NgspiceConfig, table: LookupTable, workdir: str | Path, n: int = 400, seed: int = 2,
-             chunk_size: int = 40, skip_run: bool = False, **kw) -> dict:
+def validate(cfg: NgspiceConfig, table: LookupTable, workdir: str | Path, n: int = 400, seed: int = 4,
+             chunk_size: int = 40, skip_run: bool = False, table_sha256: str | None = None, **kw) -> dict:
     pts = sample_points(table.axes, n, seed)
     ref = simulate(cfg, workdir, pts, chunk_size, skip_run)
     kw.setdefault("current_atol", 10.0 * float(cfg.options.get("abstol", 1e-12)))
@@ -304,7 +309,7 @@ def validate(cfg: NgspiceConfig, table: LookupTable, workdir: str | Path, n: int
     rep["seed"] = seed
     rep["runs"] = ref.pop("_runs")
     rep["table"] = {"device": table.meta["device"], "created": table.meta.get("created"),
-                    "corner": table.meta["corner"]}
+                    "corner": table.meta["corner"], "sha256": table_sha256}
     np.savez_compressed(Path(workdir) / "holdout_points.npz", **{k: np.asarray(v) for k, v in pts.items()},
                         **{f"ref_{k}": np.asarray(v) for k, v in ref.items()})
     (Path(workdir) / "holdout_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")

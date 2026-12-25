@@ -304,7 +304,8 @@ def assemble(cfg: SpectreConfig, results: str | Path) -> LookupTable:
 
     ok = np.ones(shape, dtype=bool)
     for name in data:
-        ok &= np.isfinite(data[name])
+        if schema.QUANTITIES.get(name, ("", True))[1]:  # optional quantities (ig, vth, vdsat) never void ok
+            ok &= np.isfinite(data[name])
     fit = fit_noise(freqs, spectra.reshape(-1, nf), max_residual=cfg.noise_max_residual, return_fmax=True)
     sfl, sth_rg, af, resid, s2, fmax = (a.reshape(shape) for a in fit)
     af = np.where(sfl == 0, 1.0, af)

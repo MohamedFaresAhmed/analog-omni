@@ -107,9 +107,12 @@ def main(argv=None) -> int:
         from .validate import format_report, validate
 
         cfg = NgspiceConfig.from_toml(args.config, **({"jobs": args.jobs} if args.jobs else {}))
+        import hashlib
+
         table = LookupTable.load(args.table)
+        sha = hashlib.sha256(Path(args.table).read_bytes()).hexdigest()
         rep = validate(cfg, table, args.workdir, n=args.n, seed=args.seed, chunk_size=args.chunk,
-                       skip_run=args.skip_run, method=args.method)
+                       skip_run=args.skip_run, method=args.method, table_sha256=sha)
         print(format_report(rep))
         return 0 if rep["accepted"] else 1
     from .ngspice import NgspiceConfig, build

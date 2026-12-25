@@ -345,7 +345,8 @@ def assemble(cfg: NgspiceConfig, workdir: str | Path, runs: list[dict] | None = 
     data = derive_dc(cfg, ops, pins["i(vd)"], pins["i(vg)"])
     ok = np.ones(shape, dtype=bool)
     for name in DC_FIELDS:
-        ok &= np.isfinite(data[name])
+        if schema.QUANTITIES.get(name, ("", True))[1]:  # optional quantities (ig, vth, vdsat) never void ok
+            ok &= np.isfinite(data[name])
 
     # Noise: spectra tagged by point index within each length.
     freqs = None
