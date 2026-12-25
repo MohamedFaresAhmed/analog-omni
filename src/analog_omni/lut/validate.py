@@ -52,20 +52,24 @@ CRITERIA = {"min_points": 20, "min_coverage": 0.98, "min_pass": 0.95, "min_offgr
 # entries (cds, csd) are judged against the matrix scale, which also scales with W.
 CAP_ATOL_REL_CGG = 0.005
 # On-grid points must reproduce a direct operating point: rtol here, with atol 1e-3 of the
-# quantity's tolerance, or a fixed ON_GRID_CURRENT_ATOL for the currents id and ig (10 x abstol
-# until 2026-12-25; with abstol = 1e-12 that allowed 1 % at 1 nA, while abstol moved currents
-# by at most 1.6e-14 A).
+# quantity's tolerance, or a fixed ON_GRID_CURRENT_ATOL for the currents id and ig: one abstol
+# (1e-12 A) for the table and one for the reference. The table's DC sweep accepts a solution
+# within abstol of a branch current, a direct operating point does not need to: at the two IHP
+# points that failed 1e-13 A, the sweep differed from the direct point by 9.9e-13 and 6.9e-13 A
+# at abstol 1e-12 and by under 1e-21 A at 1e-15 (2026-12-25). Was 10 x abstol, then 1e-13.
 ON_GRID_RTOL = 1e-6
-ON_GRID_CURRENT_ATOL = 1e-13
+ON_GRID_CURRENT_ATOL = 2e-12
 # id: a point also passes if |id_table - id_ref| / gm_ref <= this (gm_ref > 0).
 ID_GATE_REFERRED_V = 1e-3
 # Sizing check: at each off-grid point with id_ref, gm_ref > 0, solve the table's vgs for the
 # reference gm/ID at the same l, vsb and vds, on the branch above the curve's gm/ID peak, and
-# compare id there with id_ref. Gated only in saturation (vds >= vdsat_ref) and where the
-# target is at most peak_fraction of the peak; the peak is taken where id > id_floor only
-# (id crosses zero at low vgs). Points with no solution count as misses.
+# compare id there with id_ref. Gated only in saturation (vds >= vdsat_ref), where id_ref >
+# id_floor and where the target is at most peak_fraction of the peak; the peak is taken where
+# id > id_floor only (id crosses zero at low vgs; below the floor gate leakage keeps gm/ID low,
+# so such references lie below the peak, off the branch solved for). Points with no solution
+# count as misses.
 SIZING = {"rtol": 0.01, "peak_fraction": 0.8, "id_floor": 1e-9, "vgs_step": 1e-2, "bisection_steps": 30,
-          "gate": "saturation (vds >= vdsat_ref) and target <= peak_fraction * peak",
+          "gate": "saturation (vds >= vdsat_ref), id_ref > id_floor and target <= peak_fraction * peak",
           "branch": "first crossing above the gm/ID peak", "no_solution": "miss",
           "min_pass": CRITERIA["min_pass"], "min_points": CRITERIA["min_points"]}
 
@@ -325,8 +329,9 @@ def compare(table: LookupTable, pts: dict, ref: dict, tolerances: dict | None = 
 
 
 def sizing_check(table: LookupTable, pts: dict, ref: dict, reader: str | None = None,
-                 method: str = "auto") -> dict:
-    """id at the reference's gm/ID: see SIZING. Off-grid points only."""
+                 method: str = "auto", details: bool = False) -> dict:
+    """id at the reference's gm/ID: see SIZING. Off-grid points only. With details, the result
+    also holds per-point arrays under "points" (not JSON-serializable)."""
     p = SIZING
     look = lambda name, *a: table.lookup(name, *a, method=method, **({"reader": reader} if reader else {}))
     idr, gmr = np.asarray(ref["id"], float), np.asarray(ref["gm"], float)
@@ -378,7 +383,8 @@ def sizing_check(table: LookupTable, pts: dict, ref: dict, reader: str | None = 
             id_t[idx[k]] = look("id", *sub, v)
     with np.errstate(divide="ignore", invalid="ignore"):
         rel = np.abs(id_t - idr) / idr
-        gated = has & sat & np.isfinite(peak) & (target <= p["peak_fraction"] * peak)
+        gated = (has & sat & (idr > p["id_floor"]) & np.isfinite(peak)
+                 & (target <= p["peak_fraction"] * peak))
     solved = np.isfinite(id_t)
     ok = solved & (rel <= p["rtol"])
     ng = int(gated.sum())
@@ -391,7 +397,8 @@ def sizing_check(table: LookupTable, pts: dict, ref: dict, reader: str | None = 
            "ungated": {"n": int(ungated.sum()), "solved": int((ungated & solved).sum()),
                        "pass_of_solved": float(ok[ungated & solved].mean()) if (ungated & solved).any() else None,
                        "triode": int((ungated & ~sat).sum()),
-                       "above_peak_fraction": int((ungated & sat & np.isfinite(peak)).sum()),
+                       "below_id_floor": int((ungated & sat & ~(idr > p["id_floor"])).sum()),
+                       "above_peak_fraction": int((ungated & sat & (idr > p["id_floor"]) & np.isfinite(peak)).sum()),
                        "no_peak": int((has & ~np.isfinite(peak)).sum())},
            "by_region": {}, "worst": []}
     for reg in ("off", "weak", "moderate", "strong"):
@@ -406,6 +413,9 @@ def sizing_check(table: LookupTable, pts: dict, ref: dict, reader: str | None = 
                      "peak": float(peak[k]), "id_table": float(id_t[k]), "id_ref": float(idr[k]),
                      "rel": float(rel[k]), "region": str(regions[k])} for k in bad]
     out["accepted"] = bool(ng >= p["min_points"] and pas >= p["min_pass"])
+    if details:
+        out["points"] = {"gated": gated, "solved": solved, "ok": ok, "rel": rel, "vgs_table": vstar,
+                         "peak": peak, "target": target, "id_table": id_t}
     return out
 
 
@@ -436,6 +446,7 @@ def format_report(rep: dict) -> str:
         lines.append(f"sizing (id at fixed gm/ID, {SIZING['rtol']:.0%}): gated {sz['n_gated']}, pass {sz['pass']:.3f}, "
                      f"no solution {sz['no_solution_gated']}, p95 {sz['p95_rel_gated']}  "
                      f"{'ACCEPT' if sz['accepted'] else 'REJECT'}; not gated {u['n']} (triode {u['triode']}, "
+                     f"id_ref <= {SIZING['id_floor']:g} A {u['below_id_floor']}, "
                      f"above {SIZING['peak_fraction']} of peak {u['above_peak_fraction']}, no peak {u['no_peak']}), "
                      f"pass of solved {u['pass_of_solved']}")
     bad_og = [k for k, v in rep["on_grid"].items() if not v.get("pass", True)]

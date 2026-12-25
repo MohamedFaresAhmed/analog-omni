@@ -269,7 +269,7 @@ def test_protocol_covers_reader_and_the_three_checks():
     from analog_omni.lut.validate import protocol
 
     p = protocol()
-    assert p["reader"]["name"] == "E" and p["on_grid_current_atol"] == 1e-13
+    assert p["reader"]["name"] == "E" and p["on_grid_current_atol"] == 2e-12
     assert p["id_gate_referred"]["v"] == 1e-3
     assert p["sizing"]["peak_fraction"] == 0.8 and p["sizing"]["id_floor"] == 1e-9 and p["sizing"]["rtol"] == 0.01
 
@@ -288,7 +288,7 @@ def test_id_gate_referred_rule_and_plain_rate():
     assert compare(t, pts, far)["quantities"]["id"]["pass"] < 0.5
 
 
-def test_on_grid_current_allowance_is_fixed_at_1e_13():
+def test_on_grid_current_allowance_is_fixed_at_2e_12():
     from analog_omni.lut.validate import compare
 
     t = ekv_table()
@@ -297,10 +297,10 @@ def test_on_grid_current_allowance_is_fixed_at_1e_13():
     got = t.lookup("id", pts["l"], pts["vsb"], pts["vds"], pts["vgs"])
     exact = dict(ref, id=np.where(on, got, ref["id"]))
     assert compare(t, pts, exact)["on_grid"]["id"]["pass"]
-    off_by = dict(exact, id=np.where(on, got + 5e-13, ref["id"]))   # below the old 1e-11, above 1e-13
+    off_by = dict(exact, id=np.where(on, got + 5e-12, ref["id"]))   # below the old 1e-11, above 2e-12
     og = compare(t, pts, off_by)["on_grid"]["id"]
-    expected = on & (5e-13 > 1e-6 * np.abs(got) + 1e-13)             # beyond rtol 1e-6 plus 1e-13 A
-    assert expected.any() and not og["pass"] and og["atol"] == 1e-13
+    expected = on & (5e-12 > 1e-6 * np.abs(got) + 2e-12)             # beyond rtol 1e-6 plus 2e-12 A
+    assert expected.any() and not og["pass"] and og["atol"] == 2e-12
     assert len(og["failed"]) == int(expected.sum())
 
 
@@ -321,3 +321,19 @@ def test_sizing_check():
         low = dict(ref, gm=ref["gm"] * np.where(ref["gm"] / ref["id"] < 8, 0.2, 1.0))
     s2 = sizing_check(t, pts, low)
     assert s2["no_solution_gated"] > 0 and s2["pass"] < sz["pass"]
+
+
+def test_sizing_gate_needs_id_ref_above_the_floor():
+    from analog_omni.lut.validate import SIZING, sizing_check
+
+    t = ekv_table()
+    pts, ref = holdout(t, n=250)
+    sz = sizing_check(t, pts, ref)
+    assert "id_ref > id_floor" in SIZING["gate"]
+    # references below 1 nA with a low gm/ID (as gate leakage gives) are reported, never gated
+    low = ref["id"] < SIZING["id_floor"]
+    assert low.any()
+    leaky = dict(ref, gm=np.where(low, ref["gm"] * 0.05, ref["gm"]))
+    s2 = sizing_check(t, pts, leaky)
+    assert s2["n_gated"] == sz["n_gated"] and s2["pass"] == sz["pass"]
+    assert s2["ungated"]["below_id_floor"] > 0
